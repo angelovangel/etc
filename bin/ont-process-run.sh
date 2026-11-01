@@ -35,8 +35,8 @@ Options:
     -p  (required) path to ONT fastq_pass folder (or bam_pass folder - auto-detected)
     -r  (optional flag) generate faster-report html file
     -s  (optional) subsample fastq/bam files for html report gc, len, qscore and kmer calculations (default: 0.1, can be 0.1 to 1.0)
-    -n  (optional) non-barcoded run - use barcode00 in samplesheet
-    -t  (optional) trim adapters, primers and barcodes with 'dorado trim', give the sequencing kit name, e.g. SQK-NBD114-24"
+    -n  (optional) non-barcoded run - no samplesheet needed, -c is then the sample name (default: run folder name)
+    -t  (optional) trim adapters and barcodes with 'dorado demux', give the barcoding kit name, e.g. SQK-NBD114-24"
 
 makereport=false
 nonbc=false
@@ -58,19 +58,18 @@ do
    esac
 done
 
-# instread of having to supply samplesheet in nonbc runs, just make it here
-# use -c to give samples name
-if [ $nonbc == 'true' ]; then
-    temp_file=$(mktemp)
-    mv $temp_file $temp_file.csv
-    echo "sample,barcode" > $temp_file.csv
-    echo "$infile,barcode00" >> $temp_file.csv
-    infile=$temp_file.csv
+# instead of having to supply samplesheet in nonbc runs, just make it here
+# -c is then the sample name, defaults to the run folder (parent of fastq_pass)
+if [[ $nonbc == 'true' ]]; then
+    [ -d "$fastqpath" ] || { echo "directory $fastqpath does not exist" >&2; exit 2; }
+    nbsample=${infile:-$(basename "$(dirname "$(realpath "$fastqpath")")")}
+    infile=$(mktemp).csv
+    printf "sample,barcode\n%s,barcode00\n" "$nbsample" > "$infile"
 fi
 
 # mandatory arguments
 if [ ! "$infile" ] || [ ! "$fastqpath" ]; then
-  echo "arguments -c and -p must be provided"
+  echo "arguments -c and -p must be provided (only -p with -n)"
   echo "$usage" >&2; exit 1
 fi
 
@@ -167,21 +166,13 @@ if  [[ ! $samplename_idx =~ $num ]] || [[ ! $barcode_idx =~ $num ]]; then
     exit 2
 fi
 
-# if non-barcoded, mv fastq/bam files in barcode00 and proceed as ususal
-if [[ $nonbc == 'true' ]] && [[ $(ls -A $fastqpath/$globpat) ]]; then
-    echo -e "Non-barcoded run, will create $fastqpath/barcode00 directory...\n================================================================"
-    mkdir -p $fastqpath/barcode00 && mv $fastqpath/$globpat $fastqpath/barcode00/
-elif [[ $nonbc == 'true' ]]; then
-    echo -e "Non-barcoded run selected, but no $ext files found in $fastqpath \n================================================================"
-    exit 0
-fi
-
 counter=0
 while IFS="," read line; do
     [ -z "$line" ] && continue # skip empty lines
     samplename=$(echo $line | cut -f $samplename_idx -d, | tr -d '"' | tr -d " " | tr -d '\r') # also trim white spaces from sample names
     barcode=$(echo $line | cut -f $barcode_idx -d, | tr -d '"' | tr -d " " | tr -d '\r') # also trim white spaces from bc names
-    currentdir=$fastqpath/$barcode
+    # non-barcoded runs read directly from fastqpath
+    if [[ $nonbc == 'true' ]]; then currentdir=$fastqpath; else currentdir=$fastqpath/$barcode; fi
     # skip header and if barcode or sample is NA or empty!
     # [[ -z "${var//[[:space:]]/}" ]] is used to check if barcode is empty or contains only spaces
     if [[ $barcode == 'barcode' ]] || [[  -z "${barcode//[[:space:]]/}" ]] || [[ $barcode == 'NA' ]] || [[ $samplename == 'NA' ]]; then
@@ -217,31 +208,35 @@ while IFS="," read line; do
     fi
 done < $csvfile
 
-# if non-barcoded, repair the barcode00 back to original
-if [[ $nonbc == 'true' ]] && [[ $(ls -A $fastqpath/barcode00/$globpat) ]]; then
-    echo -e "Non-barcoded run, will move files in $fastqpath/barcode00 back...\n================================================================"
-    mv $fastqpath/barcode00/$globpat $fastqpath/ && rm -r $fastqpath/barcode00
-fi
-
-# optionally trim adapters/primers/barcodes from merged files with dorado trim
-# --sequencing-kit is needed for barcode trimming, without it only adapters and primers are trimmed
+# optionally trim adapters and barcodes from merged files with dorado demux
+# ('dorado trim' only removes adapters/primers, not barcodes - demux re-classifies and trims them).
+# demux writes a nested folder per barcode; all of its output (incl. unclassified, which stays
+# untrimmed) is merged back so that no reads are lost
 if [[ -n $trimkit ]]; then
     if ! command -v dorado > /dev/null; then
         echo "dorado not found, skipping trimming!" >&2
     else
-        echo -e "Trimming adapters and barcodes with dorado trim (kit: $trimkit)...\n================================================================"
+        echo -e "Trimming adapters and barcodes with dorado demux (kit: $trimkit)...\n================================================================"
         for f in $processed/$outdir/$globpat; do
             [ -e "$f" ] || continue
             tmp=${f%.$ext}.trimmed.$ext
+            demuxdir=$processed/.demux_tmp
+            rm -rf "$demuxdir"
             echo "trimming $(basename $f)"
+            trim_ok=1
             if [[ $bammode == 'true' ]]; then
-                dorado trim --sequencing-kit "$trimkit" "$f" > "$tmp"
-                trim_ok=$?
+                dorado demux --kit-name "$trimkit" --output-dir "$demuxdir" "$f" 2>/dev/null &&
+                [ -n "$(find "$demuxdir" -name '*.bam' -type f)" ] &&
+                find "$demuxdir" -name '*.bam' -type f -print0 | xargs -0 samtools merge -f "$tmp" &&
+                trim_ok=0
             else
-                # check dorado's exit status - pigz writes a gzip header even on empty input
-                dorado trim --sequencing-kit "$trimkit" --emit-fastq "$f" | pigz > "$tmp"
-                trim_ok=${PIPESTATUS[0]}
+                # check that demux wrote fastq files - pigz writes a gzip header even on empty input
+                dorado demux --kit-name "$trimkit" --emit-fastq --output-dir "$demuxdir" "$f" 2>/dev/null &&
+                [ -n "$(find "$demuxdir" -name '*.fastq' -type f)" ] &&
+                find "$demuxdir" -name '*.fastq' -type f -print0 | xargs -0 cat | pigz > "$tmp" &&
+                trim_ok=0
             fi
+            rm -rf "$demuxdir"
             # replace the original only if trimming succeeded and produced data
             if [ $trim_ok -eq 0 ] && [ -s "$tmp" ]; then
                 mv "$tmp" "$f"
