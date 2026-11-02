@@ -186,12 +186,18 @@ while IFS="," read line; do
     prefix=$(printf "%02d" $counter) # prepend zero
     # check if dir exists and has matching files, then merge (cat for fastq, samtools merge for bam);
     # skip cleanly (no output file at all) when there are no matching files, instead of writing an
-    # empty file
+    # empty file. Several barcodes can map to the same sample - their reads are appended to one file
     if [[ $bammode == 'true' ]]; then
         outfile=$processed/$outdir/${samplename}.bam
         if [ -d $currentdir ] && compgen -G "$currentdir/*.bam" > /dev/null; then
             echo "merging ${samplename} ----- ${barcode}"
-            samtools merge -f "$outfile" $currentdir/*.bam
+            if [ -s "$outfile" ]; then
+                # sample already has reads from a previous barcode, merge them in too
+                samtools merge -f "${outfile%.bam}.tmp.bam" "$outfile" $currentdir/*.bam && mv "${outfile%.bam}.tmp.bam" "$outfile"
+                rm -f "${outfile%.bam}.tmp.bam"
+            else
+                samtools merge -f "$outfile" $currentdir/*.bam
+            fi
             [ -s "$outfile" ] || { echo "merge produced no data, removing empty $outfile"; rm -f "$outfile"; }
         else
             echo "folder $currentdir not found or has no bam files, skipping!"
@@ -200,7 +206,7 @@ while IFS="," read line; do
         outfile=$processed/fastq/${samplename}.fastq.gz
         if [ -d $currentdir ] && compgen -G "$currentdir/*.fastq.gz" > /dev/null; then
             echo "merging ${samplename} ----- ${barcode}"
-            cat $currentdir/*.fastq.gz > "$outfile"
+            cat $currentdir/*.fastq.gz >> "$outfile" # append, processed is always fresh
             [ -s "$outfile" ] || { echo "merge produced no data, removing empty $outfile"; rm -f "$outfile"; }
         else
             echo "folder $currentdir not found or has no fastq.gz files, skipping!"
