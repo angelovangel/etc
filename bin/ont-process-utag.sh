@@ -14,7 +14,8 @@
 #------------------------
 # without -c every plate-map well is a sample (Plate1-A1 ...)
 # m - (optional) demux (default) or twopass: split by ONT barcode first, then by utag inside each ONT bin;
-# the samplesheet can then have an ont-barcode column (NB01 or barcode01), reads go to processed/fastq/<ONT bin>/
+# the samplesheet can then have an ont-barcode column (NB01 or barcode01), reads go to
+# processed/fastq/<sample>.fastq.gz, or <ONT bin>-<sample>.fastq.gz if a sample is in several ONT bins
 # everything after -- is passed to utag demux/twopass, e.g. -- -c nbd --ont-barcode NB01 -t 16
 # or with -m twopass: -- --dorado (reads already in barcodeNN folders), -- -k SQK-NBD114-96
 
@@ -32,7 +33,8 @@ Options:
     -c  (optional) csv or Excel file with columns 'sample','plate','well' (or 'sample','utag-fwd','utag-rev');
         for -m twopass also 'ont-barcode' (e.g. NB01), without it every ONT bin is searched for all samples
     -m  (optional) demux (default): one utag library; twopass: several ONT barcodes, split by ONT barcode first,
-        then by utag inside each ONT bin (results in processed/fastq/<ONT bin>/). twopass needs one of these after --:
+        then by utag inside each ONT bin (files are named <ONT bin>-<sample> if the same
+        sample is in several ONT bins, e.g. without 'ont-barcode'). twopass needs one of these after --:
         --dorado (reads already demultiplexed by Dorado/MinKNOW) or -k KIT (e.g. -k SQK-NBD114-96)
     -r  (optional flag) generate faster-report html file
     -s  (optional) subsample fastq files for html report gc, len, qscore and kmer calculations (default: 0.1, can be 0.1 to 1.0)
@@ -148,8 +150,19 @@ fi
 # results are copied, not moved, out of the temp folder (deleted below): it is on another filesystem,
 # and mv would try to keep the owner, which network shares refuse ("failed to preserve ownership")
 # reads to processed/fastq, the folder name ont-process-run.sh uses: the contents of utag's samples/
-# (<sample>.fastq.gz; twopass: <ONT bin>/<sample>) and ont_bins/ (twopass --pass1-only);
-# utag writes no file for 0-read samples
+# (<sample>.fastq.gz) and ont_bins/ (twopass --pass1-only); utag writes no file for 0-read samples
+# twopass writes samples/<ONT bin>/<sample>: move them up into samples/. If any sample is in several ONT bins
+# (no ont-barcode in the samplesheet) all files get the ONT bin in their name, so that none is overwritten
+if [[ $mode == 'twopass' && -d "$utag_out/samples" ]]; then
+    dups=$(tail -n +2 "$utag_out/summary.tsv" | cut -f2 | sort | uniq -d | head -1)
+    for f in "$utag_out"/samples/*/*; do
+        [ -f "$f" ] || continue
+        prefix=''
+        [ "$dups" ] && prefix="$(basename "$(dirname "$f")")-"
+        mv "$f" "$utag_out/samples/$prefix$(basename "$f")"
+    done
+    find "$utag_out/samples" -mindepth 1 -type d -empty -delete
+fi
 for d in samples ont_bins; do
     if [ -d "$utag_out/$d" ] && [ -n "$(ls -A "$utag_out/$d")" ]; then
         cp -R "$utag_out/$d"/* "$processed/fastq/"
@@ -165,7 +178,7 @@ for f in summary.tsv unexpected.tsv decoys.tsv ont_bins.tsv run_summary.csv utag
 done
 rm -rf "$utag_tmp"
 
-# all per-sample / per-bin read files, also in subfolders (twopass: fastq/<ONT bin>/)
+# all per-sample (twopass --pass1-only: per-bin) read files
 reads_files=()
 while IFS= read -r f; do reads_files+=("$f"); done < <(
     find "$processed/fastq" -type f \( -name '*.fastq.gz' -o -name '*.fastq' \) 2> /dev/null | sort)
@@ -183,17 +196,6 @@ if [[ $makereport == 'true' ]]; then
         echo -e 'Running nextflow ...\n================================================================'
         nf_temp=$(mktemp -d)
         reads_abs=$(realpath "$processed/fastq")
-        # faster-report does not look in subfolders: for twopass give it one flat folder with <ONT bin>-<sample>.fastq.gz.
-        # Hard links (or copies, if the file system has none) - symlinks would not resolve inside the docker container
-        flat="$processed/report-reads"
-        if [[ $mode == 'twopass' ]]; then
-            mkdir -p "$flat"
-            for f in "${reads_files[@]}"; do
-                name=${f#"$processed/fastq/"}
-                ln "$f" "$flat/${name//\//-}" 2> /dev/null || cp "$f" "$flat/${name//\//-}"
-            done
-            reads_abs=$(realpath "$flat")
-        fi
         processed_abs=$(realpath "$processed")
         echo -e "nextflow run angelovangel/faster-report --reads $reads_abs --subsample $subs\n-----------------"
         if ( cd "$nf_temp" && nextflow run angelovangel/faster-report --reads "$reads_abs" --subsample $subs); then
@@ -203,7 +205,6 @@ if [[ $makereport == 'true' ]]; then
             echo "nextflow faster-report failed!"
             rm -rf "$nf_temp"
         fi
-        rm -rf "$flat"
     fi
 fi
 
