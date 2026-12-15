@@ -1,6 +1,6 @@
 #! /usr/bin/env bash
 # dependencies: utag (+ barbell), parallel, faster, nextflow (for -r)
-# demultiplex custom utag (CDI/UDI) amplicon libraries with 'utag demux' and lay out the results
+# demultiplex custom utag (CDI/UDI) amplicon libraries with 'utag demux' or 'utag twopass' and lay out the results
 # like ont-process-run.sh: processed/fastq/<sample>.fastq.gz, processed/samplesheet.*,
 # processed/fastq-stats.tsv and optionally processed/faster-report.html
 # utag's summary files (summary.tsv, unexpected.tsv, run_summary.csv, utag.log, inspect.txt) are kept
@@ -13,32 +13,41 @@
 # Soil_A,1,A1
 #------------------------
 # without -c every plate-map well is a sample (Plate1-A1 ...)
-# everything after -- is passed to utag demux, e.g. -- -c nbd --ont-barcode NB01 -t 16
+# m - (optional) demux (default) or twopass: split by ONT barcode first, then by utag inside each ONT bin;
+# the samplesheet can then have an ont-barcode column (NB01 or barcode01), reads go to processed/fastq/<ONT bin>/
+# everything after -- is passed to utag demux/twopass, e.g. -- -c nbd --ont-barcode NB01 -t 16
+# or with -m twopass: -- --dorado (reads already in barcodeNN folders), -- -k SQK-NBD114-96
 
 # setup
 # set -e
-usage="$(basename "$0") [-p fastqpath] [-c samplesheet] [-h] [-r] [-s subsample] [-- utag demux options]
+usage="$(basename "$0") [-p fastqpath] [-c samplesheet] [-m demux|twopass] [-h] [-r] [-s subsample] [-- utag options]
 
-Demultiplex utag amplicon libraries with 'utag demux', then cat/rename the per-sample fastq files
+Demultiplex utag amplicon libraries with 'utag demux' or 'utag twopass', then cat/rename the per-sample fastq files
 and run faster or faster-report on them, like ont-process-run.sh.
 Results are saved in 'processed' next to fastqpath (for a barcodeNN folder: 'processed-barcodeNN'
 in the run folder).
 Options:
     -h  show this help text
     -p  (required) path to fastq_pass, demux, combined or a barcodeNN folder (searched recursively)
-    -c  (optional) csv or Excel file with columns 'sample','plate','well' (or 'sample','utag-fwd','utag-rev')
+    -c  (optional) csv or Excel file with columns 'sample','plate','well' (or 'sample','utag-fwd','utag-rev');
+        for -m twopass also 'ont-barcode' (e.g. NB01), without it every ONT bin is searched for all samples
+    -m  (optional) demux (default): one utag library; twopass: several ONT barcodes, split by ONT barcode first,
+        then by utag inside each ONT bin (results in processed/fastq/<ONT bin>/). twopass needs one of these after --:
+        --dorado (reads already demultiplexed by Dorado/MinKNOW) or -k KIT (e.g. -k SQK-NBD114-96)
     -r  (optional flag) generate faster-report html file
     -s  (optional) subsample fastq files for html report gc, len, qscore and kmer calculations (default: 0.1, can be 0.1 to 1.0)
-    --  options after this are passed to 'utag demux' (e.g. -c nbd --ont-barcode NB01 -t 16), not -r/-o/--samplesheet"
+    --  options after this are passed to 'utag demux' or 'utag twopass' (e.g. -c nbd --ont-barcode NB01 -t 16), not -r/-o/--samplesheet"
 
 makereport=false
 subs=0.1
+mode=demux
 
-while getopts :hrc:p:s: flag
+while getopts :hrc:m:p:s: flag
 do
    case "${flag}" in
       h) echo "$usage"; exit;;
       c) infile=${OPTARG};;
+      m) mode=${OPTARG};;
       p) fastqpath=${OPTARG%/};;
       r) makereport=true;;
       s) subs=${OPTARG};;
@@ -48,7 +57,12 @@ do
 done
 shift $((OPTIND - 1))
 [ "$1" == '--' ] && shift
-# remaining "$@" are utag demux options
+# remaining "$@" are utag demux/twopass options
+
+if [[ $mode != 'demux' && $mode != 'twopass' ]]; then
+  echo "-m must be demux or twopass, not '$mode'" >&2
+  echo "$usage" >&2; exit 1
+fi
 
 # mandatory arguments
 if [ ! "$fastqpath" ]; then
@@ -115,11 +129,11 @@ run_label=$(basename "$processed")
 run_label=$(basename "$(dirname "$processed")")${run_label#processed}
 utag_out="$utag_tmp/$run_label"
 
-echo -e "Running utag demux ...\n================================================================"
+echo -e "Running utag $mode ...\n================================================================"
 # no --gzip: barbell would compress every per-tag-pair file while trimming; the samples are compressed
 # with pigz below instead
-if ! utag demux --color never -r "$fastqpath" -o "$utag_out" "${samplesheet_args[@]}" "$@"; then
-    echo "utag demux failed!" >&2
+if ! utag "$mode" --color never -r "$fastqpath" -o "$utag_out" "${samplesheet_args[@]}" "$@"; then
+    echo "utag $mode failed!" >&2
     exit 1
 fi
 
@@ -144,7 +158,9 @@ done
 # utag's run report (read fate, patterns, metrics, plate heatmap) to processed/
 [ -f "$utag_out/run_summary.html" ] && cp "$utag_out/run_summary.html" "$processed/"
 mkdir -p "$processed/utag"
-for f in summary.tsv unexpected.tsv run_summary.csv utag.log barbell/inspect.txt; do
+# ont_bins.tsv, pass1_*: twopass only
+for f in summary.tsv unexpected.tsv decoys.tsv ont_bins.tsv run_summary.csv utag.log \
+    barbell/inspect.txt barbell/pass1_kit.log barbell/pass1_inspect.txt; do
     [ -f "$utag_out/$f" ] && cp "$utag_out/$f" "$processed/utag/"
 done
 rm -rf "$utag_tmp"
@@ -167,6 +183,17 @@ if [[ $makereport == 'true' ]]; then
         echo -e 'Running nextflow ...\n================================================================'
         nf_temp=$(mktemp -d)
         reads_abs=$(realpath "$processed/fastq")
+        # faster-report does not look in subfolders: for twopass give it one flat folder with <ONT bin>-<sample>.fastq.gz.
+        # Hard links (or copies, if the file system has none) - symlinks would not resolve inside the docker container
+        flat="$processed/report-reads"
+        if [[ $mode == 'twopass' ]]; then
+            mkdir -p "$flat"
+            for f in "${reads_files[@]}"; do
+                name=${f#"$processed/fastq/"}
+                ln "$f" "$flat/${name//\//-}" 2> /dev/null || cp "$f" "$flat/${name//\//-}"
+            done
+            reads_abs=$(realpath "$flat")
+        fi
         processed_abs=$(realpath "$processed")
         echo -e "nextflow run angelovangel/faster-report --reads $reads_abs --subsample $subs\n-----------------"
         if ( cd "$nf_temp" && nextflow run angelovangel/faster-report --reads "$reads_abs" --subsample $subs); then
@@ -176,6 +203,7 @@ if [[ $makereport == 'true' ]]; then
             echo "nextflow faster-report failed!"
             rm -rf "$nf_temp"
         fi
+        rm -rf "$flat"
     fi
 fi
 
